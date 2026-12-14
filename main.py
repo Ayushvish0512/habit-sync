@@ -858,13 +858,16 @@ async def update_task(task_id: str, payload: dict, request: Request):
 
 @app.delete("/api/tasks/{task_id}")
 async def remove_task(task_id: str, request: Request):
-    await require_user(request)
+    user_id = await require_user(request)
     oid = _oid(task_id)
     if oid is None:
         raise HTTPException(status_code=404, detail="Task not found")
-    result = await database.db.tasks.delete_one({"_id": oid})
-    if result.deleted_count == 0:
+    task = await database.db.tasks.find_one({"_id": oid})
+    if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    if task.get("householdId") not in await _caller_household_ids(user_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    await database.db.tasks.delete_one({"_id": oid})
     return {"ok": True}
 
 
@@ -893,9 +896,14 @@ async def list_occurrences(
 
 @app.patch("/api/occurrences/{occurrence_id}")
 async def update_occurrence(occurrence_id: str, payload: dict, request: Request):
-    await require_user(request)
+    user_id = await require_user(request)
     oid = _oid(occurrence_id)
     if oid is None:
+        raise HTTPException(status_code=404, detail="Occurrence not found")
+    existing_occurrence = await database.db.task_occurrences.find_one({"_id": oid})
+    if not existing_occurrence:
+        raise HTTPException(status_code=404, detail="Occurrence not found")
+    if existing_occurrence.get("householdId") not in await _caller_household_ids(user_id):
         raise HTTPException(status_code=404, detail="Occurrence not found")
     updates = {}
     status = payload.get("status")
@@ -929,14 +937,16 @@ async def list_notifications(request: Request):
 
 @app.patch("/api/notifications/{notification_id}/read")
 async def mark_notification_read(notification_id: str, request: Request):
-    await require_user(request)
+    user_id = await require_user(request)
     oid = _oid(notification_id)
     if oid is None:
         raise HTTPException(status_code=404, detail="Notification not found")
+    caller_oid = _oid(user_id)
+    owner_value = caller_oid if caller_oid is not None else user_id
     result = await database.db.notifications.update_one(
-        {"_id": oid}, {"$set": {"readAt": datetime.utcnow()}}
+        {"_id": oid, "userId": owner_value}, {"$set": {"readAt": datetime.utcnow()}}
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Notification not found")
-    notification = await database.db.notifications.find_one({"_id": oid})
+    notification = await database.db.notifications.find_one({"_id": oid, "userId": owner_value})
     return {"notification": notification_out(notification)}
