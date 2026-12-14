@@ -2,7 +2,7 @@
 # The backend is the FastAPI app in main.py (with database.py and requirements.txt).
 services:
   - type: web
-    name: habit-sync-api
+    name: habit-sync-noii
     runtime: python
     plan: free
     region: oregon
