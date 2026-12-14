@@ -1,5 +1,6 @@
 """FastAPI backend for RoutineSync (MongoDB via motor)."""
 import os
+import re
 import secrets
 from datetime import datetime
 from typing import Optional
@@ -10,6 +11,7 @@ from bson import ObjectId
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from pymongo.errors import DuplicateKeyError
 
 import database
 
@@ -24,6 +26,14 @@ app.add_middleware(
 )
 
 JWT_SECRET = os.environ.get("JWT_SECRET", "routinesync-dev-secret")
+
+
+@app.on_event("startup")
+async def create_indexes():
+    try:
+        await database.db.users.create_index("email", unique=True)
+    except Exception:
+        pass
 
 DEMO_USERS = [
     {"name": "Alex", "email": "alex@routinesync.app", "password": "demo", "relation": "Owner"},
@@ -139,6 +149,14 @@ def user_out(user: dict) -> dict:
     return {"id": str(user["_id"]), "name": user["name"], "email": user["email"]}
 
 
+async def _user_by_email(email: str):
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return None
+    pattern = "^" + re.escape(normalized) + "$"
+    return await database.db.users.find_one({"email": {"$regex": pattern, "$options": "i"}})
+
+
 # ---------- endpoints ----------
 @app.get("/health")
 async def health():
@@ -148,21 +166,25 @@ async def health():
 # --- auth ---
 @app.post("/api/auth/signup")
 async def signup(user_in: UserCreate, response: Response):
-    existing = await database.db.users.find_one({"email": user_in.email.lower()})
+    email = user_in.email.strip().lower()
+    existing = await _user_by_email(email)
     if existing:
         raise HTTPException(status_code=409, detail="Email already registered")
     password_hash = bcrypt.hashpw(user_in.password.encode(), bcrypt.gensalt()).decode()
-    user = await database.db.users.insert_one(
-        {
-            "name": user_in.name,
-            "email": user_in.email.lower(),
-            "passwordHash": password_hash,
-            "authProvider": "email",
-            "timezone": "Asia/Kolkata",
-            "settings": {"notificationsEnabled": True, "privateTaskLock": False},
-            "createdAt": datetime.utcnow(),
-        }
-    )
+    try:
+        user = await database.db.users.insert_one(
+            {
+                "name": user_in.name,
+                "email": email,
+                "passwordHash": password_hash,
+                "authProvider": "email",
+                "timezone": "Asia/Kolkata",
+                "settings": {"notificationsEnabled": True, "privateTaskLock": False},
+                "createdAt": datetime.utcnow(),
+            }
+        )
+    except DuplicateKeyError:
+        raise HTTPException(status_code=409, detail="Email already registered")
     household = await database.db.households.insert_one(
         {"name": f"{user_in.name}'s Household", "ownerUserId": user.inserted_id, "inviteCode": make_invite_code()}
     )
@@ -177,15 +199,15 @@ async def signup(user_in: UserCreate, response: Response):
             "joinedAt": datetime.utcnow(),
         }
     )
-    await _link_pending_invitations({"_id": user.inserted_id, "email": user_in.email.lower()})
-    created_user = {"_id": user.inserted_id, "name": user_in.name, "email": user_in.email.lower()}
+    await _link_pending_invitations({"_id": user.inserted_id, "email": email})
+    created_user = {"_id": user.inserted_id, "name": user_in.name, "email": email}
     set_auth_cookie(response, user.inserted_id)
     return {"ok": True, "user": user_out(created_user), "token": sign_token(user.inserted_id)}
 
 
 @app.post("/api/auth/signin")
 async def signin(user_in: SigninRequest, response: Response):
-    user = await database.db.users.find_one({"email": user_in.email.lower()})
+    user = await _user_by_email(user_in.email)
     if not user or not user.get("passwordHash"):
         raise HTTPException(status_code=401, detail="Invalid credentials")
     valid = bcrypt.checkpw(user_in.password.encode(), user["passwordHash"].encode())
@@ -218,27 +240,73 @@ async def me(request: Request):
     }
 
 
+async def _ensure_demo_household():
+    demo_users = {}
+    for demo in DEMO_USERS:
+        user = await _user_by_email(demo["email"])
+        if user is None:
+            password_hash = bcrypt.hashpw(demo["password"].encode(), bcrypt.gensalt()).decode()
+            result = await database.db.users.insert_one(
+                {
+                    "name": demo["name"],
+                    "email": demo["email"],
+                    "passwordHash": password_hash,
+                    "authProvider": "email",
+                    "timezone": "Asia/Kolkata",
+                    "settings": {"notificationsEnabled": True, "privateTaskLock": False},
+                    "createdAt": datetime.utcnow(),
+                }
+            )
+            user = await database.db.users.find_one({"_id": result.inserted_id})
+        demo_users[demo["email"]] = user
+    household = await database.db.households.find_one({"inviteCode": "DEMO01"})
+    if household is None:
+        owner = demo_users[DEMO_USERS[0]["email"]]
+        result = await database.db.households.insert_one(
+            {"name": "Demo Household", "ownerUserId": owner["_id"], "inviteCode": "DEMO01"}
+        )
+        household = await database.db.households.find_one({"_id": result.inserted_id})
+    for demo in DEMO_USERS:
+        user = demo_users[demo["email"]]
+        membership = await database.db.household_members.find_one(
+            {"householdId": household["_id"], "userId": user["_id"]}
+        )
+        if membership is None:
+            await database.db.household_members.insert_one(
+                {
+                    "householdId": household["_id"],
+                    "userId": user["_id"],
+                    "displayName": demo["name"],
+                    "relation": demo["relation"],
+                    "role": "owner" if demo["relation"] == "Owner" else "member",
+                    "status": "active",
+                    "joinedAt": datetime.utcnow(),
+                }
+            )
+        elif membership.get("status") != "active":
+            await database.db.household_members.update_one(
+                {"_id": membership["_id"]},
+                {
+                    "$set": {
+                        "displayName": demo["name"],
+                        "relation": demo["relation"],
+                        "status": "active",
+                        "joinedAt": datetime.utcnow(),
+                        "updatedAt": datetime.utcnow(),
+                    }
+                },
+            )
+    return household
+
+
 @app.post("/api/auth/demo-signin")
 async def demo_signin(payload: dict, response: Response):
     email = payload.get("email")
     demo = next((d for d in DEMO_USERS if d["email"] == email), None)
     if not demo:
         raise HTTPException(status_code=400, detail="Not a demo account")
-    user = await database.db.users.find_one({"email": email})
-    if not user:
-        password_hash = bcrypt.hashpw(demo["password"].encode(), bcrypt.gensalt()).decode()
-        result = await database.db.users.insert_one(
-            {
-                "name": demo["name"],
-                "email": email,
-                "passwordHash": password_hash,
-                "authProvider": "email",
-                "timezone": "Asia/Kolkata",
-                "settings": {"notificationsEnabled": True, "privateTaskLock": False},
-                "createdAt": datetime.utcnow(),
-            }
-        )
-        user = await database.db.users.find_one({"_id": result.inserted_id})
+    await _ensure_demo_household()
+    user = await _user_by_email(email)
     await _link_pending_invitations(user)
     set_auth_cookie(response, user["_id"])
     return {"user": user_out(user), "token": sign_token(user["_id"])}
@@ -576,7 +644,7 @@ async def invite_member(payload: MemberInvite, request: Request):
     invited_email = payload.email.lower() if payload.email else None
     target_user = None
     if invited_email:
-        target_user = await database.db.users.find_one({"email": invited_email})
+        target_user = await _user_by_email(invited_email)
     if target_user is not None:
         target_id = target_user["_id"]
         if target_id == _oid(user_id):
