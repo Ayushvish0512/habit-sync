@@ -21,7 +21,7 @@ Netlify proxy redirect  ──►  this backend on Render  ──►  MongoDB
 | File | Responsibility |
 | --- | --- |
 | `main.py` | The whole API: CORS, JWT helpers, request models, and all endpoints (auth, households, members, tasks, occurrences, notifications). |
-| `database.py` | Creates the Motor client from `MONGODB_URL` and exposes `db` (database handle, default name `Routinesync`). |
+| `database.py` | Loads `.env`, creates the Motor client from `MONGODB_URL` (required — the Render/Atlas database; localhost URLs are rejected) and exposes `db` (database handle, default name `Routinesync`). |
 | `requirements.txt` | Python dependencies (see above). |
 | `render.yaml` | Render blueprint: deploys this repo as a Python web service (`habit-sync-noii`) running `uvicorn main:app`. |
 
@@ -29,8 +29,9 @@ Netlify proxy redirect  ──►  this backend on Render  ──►  MongoDB
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `MONGODB_URL` | yes | MongoDB connection string (Atlas or a local instance). |
+| `MONGODB_URL` | yes | Atlas connection string — the **same database** used by Render in production and by the local backend via `.env`. There is no local MongoDB. |
 | `DATABASE_NAME` | no | Database name (default `Routinesync`). |
+| `LOG_LEVEL` | no | Logging verbosity (`INFO` default; set `DEBUG` on Render for `/health` ping logs too). |
 | `JWT_SECRET` | yes in prod | Secret used to sign/verify tokens (defaults to a dev-only value — always override in production). |
 | `APP_URL` | no | Comma-separated list of allowed CORS origins (your Netlify site URL). |
 
@@ -96,13 +97,18 @@ Documents use MongoDB `ObjectId` `_id`s internally; the API serializes them as s
 python -m venv .venv
 # activate: .venv\Scripts\activate   (Windows)   |   source .venv/bin/activate (macOS/Linux)
 pip install -r requirements.txt
-set MONGODB_URL=mongodb://127.0.0.1:27017        # PowerShell: $env:MONGODB_URL = "..."
-set APP_URL=http://localhost:3000
+# .env must contain MONGODB_URL=<the same Atlas URI used on Render> (plus APP_URL/JWT_SECRET for dev)
 uvicorn main:app --host 0.0.0.0 --port 5000
 ```
 
+There is no local MongoDB: the backend reads `habit-sync/.env` (git-ignored), so local and Render share one Atlas database — accounts/data are identical. The startup log prints `MongoDB configured host=… database=Routinesync` (host only, never credentials) to confirm.
+
 Then start the frontend (`habit-tracker`); its dev proxy forwards `/api/*` here.
+
+## Logs (Render)
+
+The backend logs to stdout, so render.com → your service → **Logs** shows startup (`RoutineSync API starting…`), Mongo host/database, an INFO line per request (`method=… path=… status=… duration_ms=…`; `/health` pings are DEBUG-only), auth events (`signup_success`, `signin_failed_*`, `demo_signin_success` — emails/user ids only, never passwords/tokens), invites/linking, and tracebacks for unhandled errors. Set `LOG_LEVEL=DEBUG` in Render env vars if you also want the `/health` wake-up pings in the log.
 
 ## Hosting on Render
 
-`render.yaml` defines a Python web service named `habit-sync-noii` (build: `pip install -r requirements.txt`, start: `uvicorn main:app --port $PORT`). In the Render dashboard set `MONGODB_URL` (Render Mongo add-on or Atlas) and `APP_URL` (your Netlify site URL); `JWT_SECRET` is auto-generated. The frontend reaches it through the Netlify `/api/*` proxy, so the Render URL stays hidden from browsers.
+`render.yaml` defines a Python web service named `habit-sync-noii` (build: `pip install -r requirements.txt`, start: `uvicorn main:app --port $PORT`). In the Render dashboard set `MONGODB_URL` (Atlas — the same database your local backend uses via `.env`) and `APP_URL` (your Netlify site URL); `JWT_SECRET` is auto-generated. Watch the service's **Logs** tab for the backend logs described above. The frontend reaches it through the Netlify `/api/*` proxy, so the Render URL stays hidden from browsers.

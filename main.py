@@ -1,7 +1,10 @@
 """FastAPI backend for RoutineSync (MongoDB via motor)."""
+import logging
 import os
 import re
 import secrets
+import sys
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -10,10 +13,18 @@ import jwt
 from bson import ObjectId
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from pymongo.errors import DuplicateKeyError
 
-import database
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    stream=sys.stdout,
+)
+logger = logging.getLogger("routinesync")
+
+import database  # noqa: E402
 
 app = FastAPI(title="RoutineSync API")
 
@@ -25,15 +36,67 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception(
+            "request_failed method=%s path=%s",
+            request.method,
+            request.url.path,
+        )
+        raise
+    duration_ms = round((time.perf_counter() - start) * 1000)
+    if request.url.path == "/health":
+        logger.debug(
+            "method=%s path=%s status=%s duration_ms=%s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+        )
+    else:
+        logger.info(
+            "method=%s path=%s status=%s duration_ms=%s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+        )
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception(
+        "unhandled_error method=%s path=%s error=%s",
+        request.method,
+        request.url.path,
+        exc,
+    )
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
 JWT_SECRET = os.environ.get("JWT_SECRET", "routinesync-dev-secret")
 
 
 @app.on_event("startup")
 async def create_indexes():
+    logger.info(
+        "RoutineSync API starting database=%s",
+        database.DATABASE_NAME,
+    )
     try:
         await database.db.users.create_index("email", unique=True)
-    except Exception:
-        pass
+        logger.info("users.email unique index ensured")
+    except Exception as exc:
+        logger.warning(
+            "could not create users.email unique index (duplicate emails may already exist): %s",
+            exc,
+        )
 
 DEMO_USERS = [
     {"name": "Alex", "email": "alex@routinesync.app", "password": "demo", "relation": "Owner"},
@@ -169,6 +232,7 @@ async def signup(user_in: UserCreate, response: Response):
     email = user_in.email.strip().lower()
     existing = await _user_by_email(email)
     if existing:
+        logger.warning("signup_duplicate email=%s", email)
         raise HTTPException(status_code=409, detail="Email already registered")
     password_hash = bcrypt.hashpw(user_in.password.encode(), bcrypt.gensalt()).decode()
     try:
@@ -184,6 +248,7 @@ async def signup(user_in: UserCreate, response: Response):
             }
         )
     except DuplicateKeyError:
+        logger.warning("signup_duplicate_race email=%s", email)
         raise HTTPException(status_code=409, detail="Email already registered")
     household = await database.db.households.insert_one(
         {"name": f"{user_in.name}'s Household", "ownerUserId": user.inserted_id, "inviteCode": make_invite_code()}
@@ -201,6 +266,7 @@ async def signup(user_in: UserCreate, response: Response):
     )
     await _link_pending_invitations({"_id": user.inserted_id, "email": email})
     created_user = {"_id": user.inserted_id, "name": user_in.name, "email": email}
+    logger.info("signup_success user_id=%s email=%s", user.inserted_id, email)
     set_auth_cookie(response, user.inserted_id)
     return {"ok": True, "user": user_out(created_user), "token": sign_token(user.inserted_id)}
 
@@ -209,11 +275,14 @@ async def signup(user_in: UserCreate, response: Response):
 async def signin(user_in: SigninRequest, response: Response):
     user = await _user_by_email(user_in.email)
     if not user or not user.get("passwordHash"):
+        logger.warning("signin_failed_no_account email=%s", user_in.email.strip().lower())
         raise HTTPException(status_code=401, detail="Invalid credentials")
     valid = bcrypt.checkpw(user_in.password.encode(), user["passwordHash"].encode())
     if not valid:
+        logger.warning("signin_failed_bad_password user_id=%s email=%s", user["_id"], user.get("email"))
         raise HTTPException(status_code=401, detail="Invalid credentials")
     await _link_pending_invitations(user)
+    logger.info("signin_success user_id=%s email=%s", user["_id"], user.get("email"))
     set_auth_cookie(response, user["_id"])
     return {"user": user_out(user), "token": sign_token(user["_id"])}
 
@@ -308,6 +377,7 @@ async def demo_signin(payload: dict, response: Response):
     await _ensure_demo_household()
     user = await _user_by_email(email)
     await _link_pending_invitations(user)
+    logger.info("demo_signin_success user_id=%s email=%s", user["_id"], user.get("email"))
     set_auth_cookie(response, user["_id"])
     return {"user": user_out(user), "token": sign_token(user["_id"])}
 
@@ -438,23 +508,47 @@ async def _shared_household_ids(user_id: str, household_id: Optional[str]):
 
 
 async def _link_pending_invitations(user: dict):
-    email = (user.get("email") or "").lower()
+    email = (user.get("email") or "").strip().lower()
     if not email or not user.get("_id"):
         return
-    await database.db.household_members.update_many(
-        {"invitedEmail": email, "status": "invited"},
-        {
-            "$set": {
+    placeholders = await database.db.household_members.find(
+        {"status": "invited", "$or": [{"invitedEmail": email}, {"displayName": email}]}
+    ).to_list(None)
+    if placeholders:
+        logger.info(
+            "link_pending_invitations email=%s count=%s",
+            email,
+            len(placeholders),
+        )
+    for placeholder in placeholders:
+        existing = await database.db.household_members.find_one(
+            {
+                "householdId": placeholder.get("householdId"),
                 "userId": user["_id"],
                 "status": "active",
-                "joinedAt": datetime.utcnow(),
-                "updatedAt": datetime.utcnow(),
             }
-        },
-    )
+        )
+        if existing is not None and existing["_id"] != placeholder["_id"]:
+            await database.db.household_members.update_one(
+                {"_id": placeholder["_id"]},
+                {"$set": {"status": "removed", "updatedAt": datetime.utcnow()}},
+            )
+            continue
+        updates = {
+            "userId": user["_id"],
+            "invitedEmail": email,
+            "status": "active",
+            "joinedAt": datetime.utcnow(),
+            "updatedAt": datetime.utcnow(),
+        }
+        if (placeholder.get("displayName") or "").strip().lower() == email:
+            updates["displayName"] = user.get("name") or placeholder.get("displayName")
+        await database.db.household_members.update_one(
+            {"_id": placeholder["_id"]}, {"$set": updates}
+        )
 
 
-def member_out(member: dict, user: Optional[dict] = None) -> dict:
+def member_out(member: dict, user: Optional[dict] = None, household_name: Optional[str] = None) -> dict:
     if user is not None:
         user_value = {
             "id": str(user["_id"]),
@@ -471,6 +565,7 @@ def member_out(member: dict, user: Optional[dict] = None) -> dict:
     return {
         "id": str(member["_id"]),
         "householdId": _id_str(member.get("householdId")),
+        "householdName": household_name,
         "userId": user_value,
         "displayName": member.get("displayName"),
         "name": name,
@@ -620,12 +715,19 @@ async def list_members(request: Request, householdId: Optional[str] = None):
     query = {"status": {"$in": ["active", "invited"]}, "householdId": {"$in": shared_ids}}
     members = await database.db.household_members.find(query).to_list(None)
     out = []
+    household_names = {}
     for m in members:
         uid = m.get("userId")
         user = None
         if isinstance(uid, ObjectId):
             user = await database.db.users.find_one({"_id": uid})
-        out.append(member_out(m, user))
+        hid = m.get("householdId")
+        if hid not in household_names:
+            household = None
+            if isinstance(hid, ObjectId):
+                household = await database.db.households.find_one({"_id": hid})
+            household_names[hid] = household.get("name") if household else None
+        out.append(member_out(m, user, household_names[hid]))
     return {"members": out}
 
 
@@ -641,10 +743,19 @@ async def invite_member(payload: MemberInvite, request: Request):
         household_oid = mine[0] if mine else None
     if household_oid is None:
         raise HTTPException(status_code=400, detail="No household available for this user")
-    invited_email = payload.email.lower() if payload.email else None
+    household_doc = await database.db.households.find_one({"_id": household_oid})
+    household_name = household_doc.get("name") if household_doc else None
+    invited_email = payload.email.strip().lower() if payload.email else None
     target_user = None
     if invited_email:
         target_user = await _user_by_email(invited_email)
+    logger.info(
+        "invite household_id=%s inviter_user_id=%s invited_email=%s linked_account=%s",
+        household_oid,
+        user_id,
+        invited_email,
+        target_user is not None,
+    )
     if target_user is not None:
         target_id = target_user["_id"]
         if target_id == _oid(user_id):
@@ -652,11 +763,29 @@ async def invite_member(payload: MemberInvite, request: Request):
                 {"householdId": household_oid, "userId": target_id, "status": {"$in": ["active", "invited"]}}
             )
             if own is not None:
-                return {"member": member_out(own, target_user)}
+                await database.db.household_members.update_many(
+                    {
+                        "householdId": household_oid,
+                        "status": "invited",
+                        "_id": {"$ne": own["_id"]},
+                        "$or": [{"invitedEmail": invited_email}, {"displayName": invited_email}],
+                    },
+                    {"$set": {"status": "removed", "updatedAt": datetime.utcnow()}},
+                )
+                return {"member": member_out(own, target_user, household_name)}
         existing = await database.db.household_members.find_one(
             {"householdId": household_oid, "userId": target_id, "status": {"$in": ["active", "invited"]}}
         )
         if existing is not None:
+            await database.db.household_members.update_many(
+                {
+                    "householdId": household_oid,
+                    "status": "invited",
+                    "_id": {"$ne": existing["_id"]},
+                    "$or": [{"invitedEmail": invited_email}, {"displayName": invited_email}],
+                },
+                {"$set": {"status": "removed", "updatedAt": datetime.utcnow()}},
+            )
             if existing.get("status") == "invited":
                 await database.db.household_members.update_one(
                     {"_id": existing["_id"]},
@@ -670,13 +799,40 @@ async def invite_member(payload: MemberInvite, request: Request):
                     },
                 )
                 existing = await database.db.household_members.find_one({"_id": existing["_id"]})
-            return {"member": member_out(existing, target_user)}
-    if invited_email:
+            return {"member": member_out(existing, target_user, household_name)}
         placeholder = await database.db.household_members.find_one(
-            {"householdId": household_oid, "invitedEmail": invited_email, "status": "invited"}
+            {
+                "householdId": household_oid,
+                "status": "invited",
+                "$or": [{"invitedEmail": invited_email}, {"displayName": invited_email}],
+            }
         )
         if placeholder is not None:
-            return {"member": member_out(placeholder)}
+            placeholder_updates = {
+                "userId": target_id,
+                "invitedEmail": invited_email,
+                "relation": payload.relation,
+                "status": "active",
+                "joinedAt": datetime.utcnow(),
+                "updatedAt": datetime.utcnow(),
+            }
+            if (placeholder.get("displayName") or "").strip().lower() == invited_email:
+                placeholder_updates["displayName"] = target_user.get("name") or placeholder.get("displayName")
+            await database.db.household_members.update_one(
+                {"_id": placeholder["_id"]}, {"$set": placeholder_updates}
+            )
+            placeholder = await database.db.household_members.find_one({"_id": placeholder["_id"]})
+            return {"member": member_out(placeholder, target_user, household_name)}
+    if invited_email and target_user is None:
+        placeholder = await database.db.household_members.find_one(
+            {
+                "householdId": household_oid,
+                "status": "invited",
+                "$or": [{"invitedEmail": invited_email}, {"displayName": invited_email}],
+            }
+        )
+        if placeholder is not None:
+            return {"member": member_out(placeholder, None, household_name)}
     doc = {
         "householdId": household_oid,
         "displayName": target_user.get("name") if target_user is not None else payload.name,
@@ -690,7 +846,7 @@ async def invite_member(payload: MemberInvite, request: Request):
         doc["userId"] = target_user["_id"]
     result = await database.db.household_members.insert_one(doc)
     created = await database.db.household_members.find_one({"_id": result.inserted_id})
-    return {"member": member_out(created, target_user)}
+    return {"member": member_out(created, target_user, household_name)}
 
 
 @app.patch("/api/members/{member_id}")
@@ -713,7 +869,10 @@ async def update_member(member_id: str, payload: dict, request: Request):
     member = await database.db.household_members.find_one({"_id": oid})
     uid = member.get("userId")
     user = await database.db.users.find_one({"_id": uid}) if isinstance(uid, ObjectId) else None
-    return {"member": member_out(member, user)}
+    household = None
+    if isinstance(member.get("householdId"), ObjectId):
+        household = await database.db.households.find_one({"_id": member.get("householdId")})
+    return {"member": member_out(member, user, household.get("name") if household else None)}
 
 
 @app.delete("/api/members/{member_id}")
