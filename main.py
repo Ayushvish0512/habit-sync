@@ -177,6 +177,7 @@ async def signup(user_in: UserCreate, response: Response):
             "joinedAt": datetime.utcnow(),
         }
     )
+    await _link_pending_invitations({"_id": user.inserted_id, "email": user_in.email.lower()})
     created_user = {"_id": user.inserted_id, "name": user_in.name, "email": user_in.email.lower()}
     set_auth_cookie(response, user.inserted_id)
     return {"ok": True, "user": user_out(created_user), "token": sign_token(user.inserted_id)}
@@ -190,6 +191,7 @@ async def signin(user_in: SigninRequest, response: Response):
     valid = bcrypt.checkpw(user_in.password.encode(), user["passwordHash"].encode())
     if not valid:
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    await _link_pending_invitations(user)
     set_auth_cookie(response, user["_id"])
     return {"user": user_out(user), "token": sign_token(user["_id"])}
 
@@ -237,6 +239,7 @@ async def demo_signin(payload: dict, response: Response):
             }
         )
         user = await database.db.users.find_one({"_id": result.inserted_id})
+    await _link_pending_invitations(user)
     set_auth_cookie(response, user["_id"])
     return {"user": user_out(user), "token": sign_token(user["_id"])}
 
@@ -298,10 +301,13 @@ async def create_household(household_in: HouseholdCreate, request: Request):
 
 
 @app.get("/api/households/{household_id}")
-async def get_household(household_id: str):
+async def get_household(household_id: str, request: Request):
+    user_id = await require_user(request)
     try:
         oid = ObjectId(household_id)
     except Exception:
+        raise HTTPException(status_code=404, detail="Household not found")
+    if oid not in await _caller_household_ids(user_id):
         raise HTTPException(status_code=404, detail="Household not found")
     household = await database.db.households.find_one({"_id": oid})
     if not household:
@@ -334,6 +340,52 @@ async def _default_member(user_id: str):
     return await database.db.household_members.find_one({"userId": oid, "status": "active"})
 
 
+async def _caller_household_ids(user_id: str):
+    oid = _oid(user_id)
+    if oid is None:
+        return []
+    memberships = await database.db.household_members.find(
+        {"userId": oid, "status": "active"}
+    ).to_list(None)
+    ids = []
+    for membership in memberships:
+        hid = membership.get("householdId")
+        if isinstance(hid, ObjectId) and hid not in ids:
+            ids.append(hid)
+    if not ids:
+        return []
+    existing = await database.db.households.find({"_id": {"$in": ids}}).to_list(None)
+    existing_ids = {household["_id"] for household in existing}
+    return [hid for hid in ids if hid in existing_ids]
+
+
+async def _shared_household_ids(user_id: str, household_id: Optional[str]):
+    mine = await _caller_household_ids(user_id)
+    if household_id:
+        requested = _oid(household_id)
+        if requested is None or requested not in mine:
+            return []
+        return [requested]
+    return mine
+
+
+async def _link_pending_invitations(user: dict):
+    email = (user.get("email") or "").lower()
+    if not email or not user.get("_id"):
+        return
+    await database.db.household_members.update_many(
+        {"invitedEmail": email, "status": "invited"},
+        {
+            "$set": {
+                "userId": user["_id"],
+                "status": "active",
+                "joinedAt": datetime.utcnow(),
+                "updatedAt": datetime.utcnow(),
+            }
+        },
+    )
+
+
 def member_out(member: dict, user: Optional[dict] = None) -> dict:
     if user is not None:
         user_value = {
@@ -357,6 +409,7 @@ def member_out(member: dict, user: Optional[dict] = None) -> dict:
         "relation": member.get("relation"),
         "role": member.get("role"),
         "status": member.get("status"),
+        "linked": user is not None and isinstance(member.get("userId"), ObjectId),
         "invitedEmail": member.get("invitedEmail"),
         "invitedPhone": member.get("invitedPhone"),
         "avatarUrl": member.get("avatarUrl"),
@@ -492,12 +545,11 @@ def _task_payload_to_doc(payload: dict) -> dict:
 # --- members ---
 @app.get("/api/members")
 async def list_members(request: Request, householdId: Optional[str] = None):
-    await require_user(request)
-    query = {"status": "active"}
-    if householdId:
-        oid = _oid(householdId)
-        if oid is not None:
-            query["householdId"] = oid
+    user_id = await require_user(request)
+    shared_ids = await _shared_household_ids(user_id, householdId)
+    if not shared_ids:
+        return {"members": []}
+    query = {"status": {"$in": ["active", "invited"]}, "householdId": {"$in": shared_ids}}
     members = await database.db.household_members.find(query).to_list(None)
     out = []
     for m in members:
@@ -513,34 +565,76 @@ async def list_members(request: Request, householdId: Optional[str] = None):
 async def invite_member(payload: MemberInvite, request: Request):
     user_id = await require_user(request)
     household_oid = _oid(payload.householdId)
+    mine = await _caller_household_ids(user_id)
     if household_oid is not None:
-        exists = await database.db.households.find_one({"_id": household_oid})
-        if not exists:
-            household_oid = None
-    if household_oid is None:
-        member = await _default_member(user_id)
-        household_oid = member.get("householdId") if member else None
+        if household_oid not in mine:
+            raise HTTPException(status_code=404, detail="Household not found")
+    else:
+        household_oid = mine[0] if mine else None
     if household_oid is None:
         raise HTTPException(status_code=400, detail="No household available for this user")
+    invited_email = payload.email.lower() if payload.email else None
+    target_user = None
+    if invited_email:
+        target_user = await database.db.users.find_one({"email": invited_email})
+    if target_user is not None:
+        target_id = target_user["_id"]
+        if target_id == _oid(user_id):
+            own = await database.db.household_members.find_one(
+                {"householdId": household_oid, "userId": target_id, "status": {"$in": ["active", "invited"]}}
+            )
+            if own is not None:
+                return {"member": member_out(own, target_user)}
+        existing = await database.db.household_members.find_one(
+            {"householdId": household_oid, "userId": target_id, "status": {"$in": ["active", "invited"]}}
+        )
+        if existing is not None:
+            if existing.get("status") == "invited":
+                await database.db.household_members.update_one(
+                    {"_id": existing["_id"]},
+                    {
+                        "$set": {
+                            "relation": payload.relation,
+                            "status": "active",
+                            "joinedAt": datetime.utcnow(),
+                            "updatedAt": datetime.utcnow(),
+                        }
+                    },
+                )
+                existing = await database.db.household_members.find_one({"_id": existing["_id"]})
+            return {"member": member_out(existing, target_user)}
+    if invited_email:
+        placeholder = await database.db.household_members.find_one(
+            {"householdId": household_oid, "invitedEmail": invited_email, "status": "invited"}
+        )
+        if placeholder is not None:
+            return {"member": member_out(placeholder)}
     doc = {
         "householdId": household_oid,
-        "displayName": payload.name,
+        "displayName": target_user.get("name") if target_user is not None else payload.name,
         "relation": payload.relation,
         "role": "member",
-        "status": "invited",
-        "invitedEmail": payload.email,
-        "joinedAt": None,
+        "status": "active" if target_user is not None else "invited",
+        "invitedEmail": invited_email,
+        "joinedAt": datetime.utcnow() if target_user is not None else None,
     }
+    if target_user is not None:
+        doc["userId"] = target_user["_id"]
     result = await database.db.household_members.insert_one(doc)
     created = await database.db.household_members.find_one({"_id": result.inserted_id})
-    return {"member": member_out(created)}
+    return {"member": member_out(created, target_user)}
 
 
 @app.patch("/api/members/{member_id}")
 async def update_member(member_id: str, payload: dict, request: Request):
-    await require_user(request)
+    user_id = await require_user(request)
     oid = _oid(member_id)
     if oid is None:
+        raise HTTPException(status_code=404, detail="Member not found")
+    existing_member = await database.db.household_members.find_one({"_id": oid})
+    if not existing_member:
+        raise HTTPException(status_code=404, detail="Member not found")
+    if existing_member.get("householdId") not in await _caller_household_ids(user_id):
         raise HTTPException(status_code=404, detail="Member not found")
     allowed = {"displayName", "relation", "role", "status", "invitedEmail", "invitedPhone", "avatarUrl"}
     updates = {k: v for k, v in payload.items() if k in allowed}
@@ -556,10 +650,26 @@ async def update_member(member_id: str, payload: dict, request: Request):
 
 @app.delete("/api/members/{member_id}")
 async def remove_member(member_id: str, request: Request):
-    await require_user(request)
+    user_id = await require_user(request)
     oid = _oid(member_id)
     if oid is None:
         raise HTTPException(status_code=404, detail="Member not found")
+    member = await database.db.household_members.find_one({"_id": oid})
+    if not member:
+        raise HTTPException(status_code=404, detail="Member not found")
+    if member.get("householdId") not in await _caller_household_ids(user_id):
+        raise HTTPException(status_code=404, detail="Member not found")
+    caller_oid = _oid(user_id)
+    is_self = isinstance(member.get("userId"), ObjectId) and member.get("userId") == caller_oid
+    caller_membership = await database.db.household_members.find_one(
+        {"userId": caller_oid, "householdId": member.get("householdId"), "status": "active"}
+    )
+    is_owner = bool(caller_membership) and str(caller_membership.get("role") or "").lower() == "owner"
+    if not is_self and not is_owner:
+        raise HTTPException(status_code=403, detail="Only the household owner can remove members")
+    household = await database.db.households.find_one({"_id": member.get("householdId")})
+    if household and household.get("ownerUserId") == member.get("userId"):
+        raise HTTPException(status_code=400, detail="The household owner cannot be removed")
     result = await database.db.household_members.update_one(
         {"_id": oid}, {"$set": {"status": "removed", "updatedAt": datetime.utcnow()}}
     )
@@ -576,12 +686,11 @@ async def list_tasks(
     status: Optional[str] = None,
     visibility: Optional[str] = None,
 ):
-    await require_user(request)
-    query = {}
-    if householdId:
-        oid = _oid(householdId)
-        if oid is not None:
-            query["householdId"] = oid
+    user_id = await require_user(request)
+    shared_ids = await _shared_household_ids(user_id, householdId)
+    if not shared_ids:
+        return {"tasks": []}
+    query = {"householdId": {"$in": shared_ids}}
     if status:
         query["status"] = status
     if visibility:
@@ -603,6 +712,9 @@ async def create_task(payload: dict, request: Request):
                 household_oid = member.get("householdId")
             if created_by_oid is None:
                 created_by_oid = member.get("_id")
+    mine = await _caller_household_ids(user_id)
+    if household_oid is not None and household_oid not in mine:
+        household_oid = mine[0] if mine else None
     assignee = doc.get("assignee") or {}
     schedule = doc.get("schedule") or {}
     reminder = doc.get("reminder") or {"enabled": False, "leadMinutes": 10}
@@ -662,24 +774,28 @@ async def create_task(payload: dict, request: Request):
 
 @app.get("/api/tasks/{task_id}")
 async def get_task(task_id: str, request: Request):
-    await require_user(request)
+    user_id = await require_user(request)
     oid = _oid(task_id)
     if oid is None:
         raise HTTPException(status_code=404, detail="Task not found")
     task = await database.db.tasks.find_one({"_id": oid})
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    if task.get("householdId") not in await _caller_household_ids(user_id):
+        raise HTTPException(status_code=404, detail="Task not found")
     return {"task": task_out(task)}
 
 
 @app.patch("/api/tasks/{task_id}")
 async def update_task(task_id: str, payload: dict, request: Request):
-    await require_user(request)
+    user_id = await require_user(request)
     oid = _oid(task_id)
     if oid is None:
         raise HTTPException(status_code=404, detail="Task not found")
     existing = await database.db.tasks.find_one({"_id": oid})
     if not existing:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if existing.get("householdId") not in await _caller_household_ids(user_id):
         raise HTTPException(status_code=404, detail="Task not found")
     updates = {}
     for key in ("title", "notes", "category", "visibility", "escalateIfMissed"):
@@ -760,12 +876,11 @@ async def list_occurrences(
     assigneeMemberId: Optional[str] = None,
     dueDate: Optional[str] = None,
 ):
-    await require_user(request)
-    query = {}
-    if householdId:
-        oid = _oid(householdId)
-        if oid is not None:
-            query["householdId"] = oid
+    user_id = await require_user(request)
+    shared_ids = await _shared_household_ids(user_id, householdId)
+    if not shared_ids:
+        return {"occurrences": []}
+    query = {"householdId": {"$in": shared_ids}}
     if assigneeMemberId:
         oid = _oid(assigneeMemberId)
         if oid is not None:
